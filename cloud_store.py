@@ -1,14 +1,16 @@
 """Server-only Supabase PostgREST and private Storage access."""
 from __future__ import annotations
 
+import base64
 import json
 import os
-import base64
+import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent
@@ -51,11 +53,25 @@ def _headers(extra: dict | None = None) -> dict:
     return headers
 
 
+_thread_local = threading.local()
+
+
+def _session() -> requests.Session:
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _thread_local.session = sess
+    return sess
+
+
 def request(method: str, path: str, *, params=None, json_body=None, data=None,
-            headers=None, timeout=(8, 45), expected=(200, 201, 204)):
+            headers=None, timeout=(12, 45), expected=(200, 201, 204)):
     require_configured()
     try:
-        response = requests.request(
+        response = _session().request(
             method,
             f"{SUPABASE_URL}{path}",
             params=params,
@@ -298,5 +314,5 @@ def cache_put(cache_key: str, kind: str, model: str, value) -> None:
 
 
 def ping() -> bool:
-    request("GET", "/rest/v1/", timeout=(5, 12), expected=(200,))
+    request("GET", "/rest/v1/", timeout=(10, 15), expected=(200,))
     return True
