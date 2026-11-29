@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: gradecraft
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: APP_SESSION_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        value: https://bzdykeevbkdchcplkbxd.supabase.co
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: gradecraft-private
+      - key: MAX_PARALLEL_SCRIPTS
+        value: "5"
+      - key: GEMINI_MAX_IN_FLIGHT
+        value: "5"
+      - key: GEMINI_REQUESTS_PER_MINUTE
+        value: auto
+      - key: OCR_PARALLEL_PAGES
+        value: "1"
+      - key: GRADE_PARALLEL_WORKERS
+        value: "4"
+      - key: GEMINI_RATE_LIMIT_FALLBACK
+        value: "1"

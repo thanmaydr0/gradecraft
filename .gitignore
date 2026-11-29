@@ -1,0 +1,17 @@
+node_modules/
+dist/
+__pycache__/
+*.py[cod]
+knowledge_bases/
+student_submissions/
+prepared_evaluations/
+results/
+cache/
+tmp/
+.test-run-*/
+output/
+.env
+.env.*
+!.env.example
+.venv/
+venv/
