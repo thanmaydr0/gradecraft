@@ -62,7 +62,12 @@ def request(method: str, path: str, *, params=None, json_body=None, data=None,
             timeout=timeout,
         )
     except requests.RequestException as exc:
-        raise CloudStoreError("Could not reach Supabase. Check the project URL and network connection.") from exc
+        # Keep the API key out of diagnostics while preserving the connection
+        # failure type/message needed to distinguish DNS, TLS, and timeouts.
+        host = urlsplit(SUPABASE_URL).hostname or "unknown host"
+        raise CloudStoreError(
+            f"Could not reach Supabase at {host} ({type(exc).__name__}: {exc})."
+        ) from exc
     if response.status_code not in expected:
         detail = response.text[:240].replace("\n", " ")
         raise CloudStoreError(f"Supabase returned HTTP {response.status_code}: {detail}")

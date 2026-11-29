@@ -301,7 +301,12 @@ def _runtime_ready(*, check_schema=False) -> tuple[bool, str | None]:
 def require_cloud_services():
     ready, reason = _runtime_ready(check_schema=True)
     if not ready:
-        raise RuntimeError("GradeCraft needs configured Gemini and Supabase services before it can start. " + str(reason))
+        # Keep the web process alive during a transient cloud outage so Render
+        # can deploy the release and the health endpoint can report the exact
+        # degraded dependency. API operations still require Supabase and fail
+        # closed through _cloud_call until the dependency is reachable.
+        logger.error("Cloud services are unavailable during startup: %s", reason)
+        return
     # Requeue durable work left behind by a server restart. Supabase Storage
     # keeps the source PDF and the cloud cache lets completed Gemini calls reuse work.
     for state in _list_states(statuses={"queued", "ocr_processing", "recognizing", "grading"}):
