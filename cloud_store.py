@@ -17,7 +17,10 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=True)
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_KEY = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+_SUPABASE_KEY_RAW = os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
+# Keys never contain whitespace; remove line breaks introduced by multiline
+# copy/paste into hosted environment-variable forms.
+SUPABASE_KEY = "".join(_SUPABASE_KEY_RAW.split())
 SUPABASE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "gradecraft-private")
 
 
@@ -62,11 +65,21 @@ def request(method: str, path: str, *, params=None, json_body=None, data=None,
             timeout=timeout,
         )
     except requests.RequestException as exc:
-        # Keep the API key out of diagnostics while preserving the connection
-        # failure type/message needed to distinguish DNS, TLS, and timeouts.
+        # Never echo raw request exceptions: InvalidHeader messages can contain
+        # the rejected header value (including the API key itself).
         host = urlsplit(SUPABASE_URL).hostname or "unknown host"
+        if isinstance(exc, requests.exceptions.InvalidHeader):
+            detail = "invalid HTTP header; whitespace was removed from the configured key"
+        elif isinstance(exc, requests.Timeout):
+            detail = "request timed out"
+        elif isinstance(exc, requests.SSLError):
+            detail = "TLS connection error"
+        elif isinstance(exc, requests.ConnectionError):
+            detail = "connection error"
+        else:
+            detail = type(exc).__name__
         raise CloudStoreError(
-            f"Could not reach Supabase at {host} ({type(exc).__name__}: {exc})."
+            f"Could not reach Supabase at {host} ({detail})."
         ) from exc
     if response.status_code not in expected:
         detail = response.text[:240].replace("\n", " ")
