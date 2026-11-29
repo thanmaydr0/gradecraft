@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -883,6 +884,295 @@ def batch_results(batch_id: str):
         "order": "created_at.asc", "limit": "10",
     })
     return [_result_payload(row) for row in rows]
+
+
+@app.get("/api/accuracy")
+def evaluation_accuracy():
+    """Compute grounded OCR label-detection, examiner-agreement, and rubric-integrity accuracy metrics."""
+    owner_id = _active_owner_id()
+    states = _list_states()
+    eval_rows = _cloud_call(cloud_store.select, "gradecraft_evaluations", {
+        "owner_id": f"eq.{owner_id}",
+        "select": "id,knowledge_base_id,knowledge_base_name,student_name,student_filename,question_review,summary,batch_id,created_at",
+        "order": "created_at.desc", "limit": "200",
+    })
+    evaluations = [row for row in eval_rows if isinstance(row.get("summary"), dict)]
+
+    states_by_result_id = {
+        state.get("result_id"): state
+        for state in states
+        if state.get("result_id")
+    }
+
+    total_detected = 0
+    high_conf_labels = 0
+    zero_warning_papers = 0
+    prepared_with_questions = 0
+    successful_runs = 0
+    failed_runs = 0
+
+    agreed_mappings = 0
+    comparable_mappings = 0
+    remapped_count = 0
+
+    for state in states:
+        status = str(state.get("status") or "")
+        if status in {"awaiting_review", "complete"}:
+            successful_runs += 1
+        elif status in {"ocr_failed", "recognition_failed", "grading_failed"}:
+            failed_runs += 1
+
+        s_qs = [q for q in state.get("student_questions", []) if isinstance(q, dict)]
+        if s_qs:
+            prepared_with_questions += 1
+            total_detected += len(s_qs)
+            high_conf_labels += sum(1 for q in s_qs if not q.get("needs_review"))
+            if not state.get("warnings"):
+                zero_warning_papers += 1
+
+        reviewed = [r for r in state.get("reviewed_questions", []) if isinstance(r, dict)]
+        matches_by_sid = {
+            m.get("student_id"): m
+            for m in state.get("matches", [])
+            if isinstance(m, dict) and m.get("student_id")
+        }
+        for rev in reviewed:
+            sid = rev.get("student_question_id")
+            final_ref = rev.get("reference_question_id")
+            ai_match = matches_by_sid.get(sid)
+            if final_ref is None and not ai_match:
+                continue
+            comparable_mappings += 1
+            if (
+                ai_match
+                and ai_match.get("exact_label_match")
+                and ai_match.get("confidence") == "high"
+                and ai_match.get("reference_id") == final_ref
+            ):
+                agreed_mappings += 1
+            else:
+                remapped_count += 1
+
+    total_questions_graded = 0
+    valid_rubric_questions = 0
+    total_criteria = 0
+    criteria_with_evidence = 0
+    scores: list[float] = []
+    percentages: list[float] = []
+    score_bands = {"distinction": 0, "first_class": 0, "pass": 0, "support": 0}
+    scheme_acc: dict[str, dict] = {}
+    audits: list[dict] = []
+
+    for record in evaluations:
+        summary = record.get("summary") or {}
+        q_rows = [q for q in summary.get("questions", []) if isinstance(q, dict)]
+        state = states_by_result_id.get(record["id"])
+        scheme_name = record.get("knowledge_base_name") or "Standard Scheme"
+        total_val = float(summary.get("total") or 0.0)
+        pct_val = float(summary.get("percentage") or 0.0)
+        scores.append(total_val)
+        percentages.append(pct_val)
+
+        if pct_val >= 75:
+            score_bands["distinction"] += 1
+        elif pct_val >= 60:
+            score_bands["first_class"] += 1
+        elif pct_val >= 40:
+            score_bands["pass"] += 1
+        else:
+            score_bands["support"] += 1
+
+        script_valid_q = 0
+        q_by_label = {str(q.get("label") or ""): q for q in q_rows}
+        for q in q_rows:
+            total_questions_graded += 1
+            maximum = float(q.get("maximum") or 0.0)
+            awarded = float(q.get("awarded") or 0.0)
+            criteria = [c for c in q.get("criteria", []) if isinstance(c, dict)]
+            total_criteria += len(criteria)
+            ev_ok = sum(1 for c in criteria if str(c.get("evidence") or "").strip())
+            criteria_with_evidence += ev_ok
+            crit_sum_ok = (not criteria) or math.isclose(
+                sum(float(c.get("maximum") or 0.0) for c in criteria),
+                maximum,
+                abs_tol=0.05,
+            )
+            q_ok = (
+                0.0 <= awarded <= maximum <= 10.0
+                and maximum > 0.0
+                and crit_sum_ok
+                and bool(str(q.get("reason") or "").strip())
+            )
+            if q_ok:
+                valid_rubric_questions += 1
+                script_valid_q += 1
+
+        # Per-script AI label agreement vs examiner review
+        script_exact = 0
+        script_remapped = 0
+        script_needs_review = 0
+        question_checks = []
+        if state:
+            s_qs_by_id = {q.get("id"): q for q in state.get("student_questions", []) if isinstance(q, dict)}
+            r_qs_by_id = {q.get("id"): q for q in state.get("reference_questions", []) if isinstance(q, dict)}
+            matches_by_sid = {
+                m.get("student_id"): m for m in state.get("matches", []) if isinstance(m, dict) and m.get("student_id")
+            }
+            script_needs_review = sum(1 for q in s_qs_by_id.values() if q.get("needs_review"))
+            for rev in record.get("question_review") or state.get("reviewed_questions") or []:
+                if not isinstance(rev, dict):
+                    continue
+                sid = rev.get("student_question_id")
+                final_ref = rev.get("reference_question_id")
+                ai_match = matches_by_sid.get(sid)
+                s_obj = s_qs_by_id.get(sid, {})
+                q_grade = q_by_label.get(rev.get("student_label", ""), {})
+                exact_ok = bool(
+                    ai_match
+                    and ai_match.get("exact_label_match")
+                    and ai_match.get("confidence") == "high"
+                    and ai_match.get("reference_id") == final_ref
+                )
+                if final_ref is not None or ai_match:
+                    if exact_ok:
+                        script_exact += 1
+                    else:
+                        script_remapped += 1
+                ai_ref_label = r_qs_by_id.get(ai_match.get("reference_id"), {}).get("label") if ai_match else None
+                crits = [c for c in q_grade.get("criteria", []) if isinstance(c, dict)]
+                question_checks.append({
+                    "student_label": rev.get("student_label") or s_obj.get("label") or "?",
+                    "ai_suggested_label": ai_ref_label,
+                    "final_reference_label": rev.get("reference_label"),
+                    "exact_match": exact_ok,
+                    "needs_review": bool(s_obj.get("needs_review")),
+                    "awarded": q_grade.get("awarded"),
+                    "maximum": q_grade.get("maximum"),
+                    "criteria_count": len(crits),
+                    "evidence_count": sum(1 for c in crits if str(c.get("evidence") or "").strip()),
+                })
+        else:
+            for rev in record.get("question_review") or []:
+                if not isinstance(rev, dict):
+                    continue
+                q_grade = q_by_label.get(rev.get("student_label", ""), {})
+                crits = [c for c in q_grade.get("criteria", []) if isinstance(c, dict)]
+                same = _normalized_question_label(rev.get("student_label", "")) == _normalized_question_label(rev.get("reference_label", ""))
+                if rev.get("reference_question_id") is not None:
+                    if same:
+                        script_exact += 1
+                    else:
+                        script_remapped += 1
+                question_checks.append({
+                    "student_label": rev.get("student_label") or "?",
+                    "ai_suggested_label": rev.get("reference_label") if same else None,
+                    "final_reference_label": rev.get("reference_label"),
+                    "exact_match": same,
+                    "needs_review": False,
+                    "awarded": q_grade.get("awarded"),
+                    "maximum": q_grade.get("maximum"),
+                    "criteria_count": len(crits),
+                    "evidence_count": sum(1 for c in crits if str(c.get("evidence") or "").strip()),
+                })
+
+        script_comp = script_exact + script_remapped
+        script_label_acc = round(100.0 * script_exact / script_comp, 1) if script_comp else None
+        script_rubric_acc = round(100.0 * script_valid_q / len(q_rows), 1) if q_rows else None
+
+        scheme_entry = scheme_acc.setdefault(scheme_name, {
+            "scheme": scheme_name, "scripts": 0, "scores": [], "pcts": [],
+            "exact": 0, "comp": 0, "valid_q": 0, "total_q": 0,
+        })
+        scheme_entry["scripts"] += 1
+        scheme_entry["scores"].append(total_val)
+        scheme_entry["pcts"].append(pct_val)
+        scheme_entry["exact"] += script_exact
+        scheme_entry["comp"] += script_comp
+        scheme_entry["valid_q"] += script_valid_q
+        scheme_entry["total_q"] += len(q_rows)
+
+        audits.append({
+            "id": record["id"],
+            "student": record.get("student_name") or Path(record.get("student_filename", "Script")).stem,
+            "knowledgeBase": scheme_name,
+            "created_at": record.get("created_at"),
+            "total": round(total_val, 2),
+            "percentage": round(pct_val, 2),
+            "model": summary.get("model") or os.getenv("GEMINI_GRADING_MODEL", "gemini-3.8-flash"),
+            "questions_detected": len(state.get("student_questions", [])) if state else len(record.get("question_review") or q_rows),
+            "questions_graded": len(q_rows),
+            "exact_auto_matched": script_exact,
+            "human_remapped": script_remapped,
+            "needs_review_count": script_needs_review,
+            "label_accuracy_pct": script_label_acc,
+            "rubric_integrity_pct": script_rubric_acc,
+            "warnings": state.get("warnings", []) if state else [],
+            "question_checks": question_checks,
+        })
+
+    label_accuracy_pct = round(100.0 * agreed_mappings / comparable_mappings, 1) if comparable_mappings else None
+    ocr_clarity_pct = round(100.0 * high_conf_labels / total_detected, 1) if total_detected else None
+    rubric_integrity_pct = round(100.0 * valid_rubric_questions / total_questions_graded, 1) if total_questions_graded else None
+    evidence_coverage_pct = round(100.0 * criteria_with_evidence / total_criteria, 1) if total_criteria else None
+    pipeline_success_pct = round(100.0 * successful_runs / (successful_runs + failed_runs), 1) if (successful_runs + failed_runs) else None
+
+    weighted_parts = [
+        (0.35, label_accuracy_pct),
+        (0.25, ocr_clarity_pct),
+        (0.25, rubric_integrity_pct),
+        (0.15, evidence_coverage_pct),
+    ]
+    active_parts = [(w, v) for w, v in weighted_parts if v is not None]
+    overall_accuracy_pct = (
+        round(sum(w * v for w, v in active_parts) / sum(w for w, _ in active_parts), 1)
+        if active_parts else None
+    )
+
+    by_scheme = []
+    for entry in sorted(scheme_acc.values(), key=lambda x: x["scripts"], reverse=True):
+        by_scheme.append({
+            "scheme": entry["scheme"],
+            "scripts": entry["scripts"],
+            "avg_score": round(sum(entry["scores"]) / len(entry["scores"]), 1),
+            "avg_pct": round(sum(entry["pcts"]) / len(entry["pcts"]), 1),
+            "label_accuracy_pct": round(100.0 * entry["exact"] / entry["comp"], 1) if entry["comp"] else None,
+            "rubric_integrity_pct": round(100.0 * entry["valid_q"] / entry["total_q"], 1) if entry["total_q"] else None,
+        })
+
+    return {
+        "overall_accuracy_pct": overall_accuracy_pct,
+        "label_accuracy_pct": label_accuracy_pct,
+        "ocr_clarity_pct": ocr_clarity_pct,
+        "rubric_integrity_pct": rubric_integrity_pct,
+        "evidence_coverage_pct": evidence_coverage_pct,
+        "pipeline_success_pct": pipeline_success_pct,
+        "counts": {
+            "total_scripts_graded": len(evaluations),
+            "total_prepared_papers": len(states),
+            "prepared_with_questions": prepared_with_questions,
+            "zero_warning_papers": zero_warning_papers,
+            "total_detected_questions": total_detected,
+            "high_confidence_labels": high_conf_labels,
+            "comparable_mappings": comparable_mappings,
+            "agreed_mappings": agreed_mappings,
+            "remapped_count": remapped_count,
+            "total_questions_graded": total_questions_graded,
+            "valid_rubric_questions": valid_rubric_questions,
+            "total_criteria": total_criteria,
+            "criteria_with_evidence": criteria_with_evidence,
+            "successful_runs": successful_runs,
+            "failed_runs": failed_runs,
+        },
+        "averages": {
+            "average_score": round(sum(scores) / len(scores), 1) if scores else 0.0,
+            "average_percentage": round(sum(percentages) / len(percentages), 1) if percentages else 0.0,
+            "highest_score": round(max(scores), 1) if scores else 0.0,
+        },
+        "score_bands": score_bands,
+        "by_scheme": by_scheme,
+        "audits": audits[:50],
+        "scheduler": scheduler_stats(),
+    }
 
 
 from fastapi.staticfiles import StaticFiles
