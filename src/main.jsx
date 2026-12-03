@@ -65,6 +65,28 @@ async function apiFetch(url, options = {}) {
   return window.fetch(url, { ...options, headers });
 }
 
+async function readApiJson(response, fallbackMessage) {
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    // Render's edge can return an empty/non-JSON 502 while a sleeping service
+    // starts. Keep the upload flow from replacing that useful status with a
+    // misleading "Unexpected end of JSON input" error.
+  }
+
+  if (!response.ok) {
+    const detail = typeof data?.detail === 'string' ? data.detail : '';
+    const status = `HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`;
+    throw new Error(detail || `${fallbackMessage} (${status}). The server returned no readable error details; check the deployment status and retry.`);
+  }
+
+  if (!data || typeof data !== 'object') {
+    throw new Error(`${fallbackMessage}: the server returned an empty or invalid response.`);
+  }
+  return data;
+}
+
 function suggestedMappings(prepared) {
   const restored = {};
   for (const match of prepared?.matches || []) {
@@ -325,8 +347,7 @@ function App() {
         body.append('kb_id', selectedKb);
         body.append('file', answerFiles[0]);
         const res = await apiFetch(`${API}/prepare`, { method: 'POST', body });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Could not recognize question labels in student paper.');
+        const data = await readApiJson(res, 'Could not prepare the student paper');
         setPrepared(data);
         setMappings(suggestedMappings(data));
       } else {
@@ -334,16 +355,14 @@ function App() {
         body.append('kb_id', selectedKb);
         answerFiles.forEach((file) => body.append('files', file));
         const start = await apiFetch(`${API}/prepare-batch`, { method: 'POST', body });
-        const started = await start.json();
-        if (!start.ok) throw new Error(started.detail || 'Could not start the paper batch.');
+        const started = await readApiJson(start, 'Could not start the paper batch');
         setBatchId(started.batch_id);
 
         let batchState;
         do {
           await new Promise((resolve) => setTimeout(resolve, 1400));
           const statusRes = await apiFetch(`${API}/batches/${started.batch_id}`);
-          batchState = await statusRes.json();
-          if (!statusRes.ok) throw new Error(batchState.detail || 'Could not read paper batch progress.');
+          batchState = await readApiJson(statusRes, 'Could not read paper batch progress');
           const finished = (batchState.items || []).filter((item) => item.prepared || item.error).length;
           setBatchProgress({ done: finished, total: answerFiles.length, items: batchState.items || [] });
           setBusyAction(`Reading & detecting question margins in parallel: ${finished} of ${answerFiles.length} scripts ready...`);
