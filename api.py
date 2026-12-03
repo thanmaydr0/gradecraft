@@ -352,6 +352,13 @@ def _clean_questions(items) -> list[dict]:
 
 
 def _prepare_error(state: dict, status: str, message: str) -> None:
+    if "User location is not supported for the API use" in message:
+        message = (
+            "Gemini rejected requests from this server's outbound IP location "
+            "(User location is not supported for the API use). Move the Render "
+            "service to another supported region, then upload this PDF again. "
+            "The uploaded file remains in Supabase."
+        )
     state.update({"status": status, "error": message[:700], "updated_at": _now()})
     try:
         _save_state(state)
@@ -605,8 +612,9 @@ async def prepare_paper(kb_id: str = Form(...), file: UploadFile = File(...)):
         return _api_state(await run_in_threadpool(_finish_prepare, state["prepared_id"], state.get("owner_id")))
     except Exception as exc:
         current = _get_state(state["prepared_id"], state.get("owner_id"))
-        status = 422 if current.get("status") == "recognition_failed" else 502
-        raise HTTPException(status, current.get("error", "Gemini could not prepare this paper.")) from exc
+        error = current.get("error", "Gemini could not prepare this paper.")
+        status = 503 if "outbound IP location" in error else 422 if current.get("status") == "recognition_failed" else 502
+        raise HTTPException(status, error) from exc
 
 
 @app.post("/api/prepare-batch")
