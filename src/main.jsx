@@ -342,44 +342,34 @@ function App() {
     setBatchId('');
 
     try {
-      if (answerFiles.length === 1) {
-        const body = new FormData();
-        body.append('kb_id', selectedKb);
-        body.append('file', answerFiles[0]);
-        const res = await apiFetch(`${API}/prepare`, { method: 'POST', body });
-        const data = await readApiJson(res, 'Could not prepare the student paper');
-        setPrepared(data);
-        setMappings(suggestedMappings(data));
-      } else {
-        const body = new FormData();
-        body.append('kb_id', selectedKb);
-        answerFiles.forEach((file) => body.append('files', file));
-        const start = await apiFetch(`${API}/prepare-batch`, { method: 'POST', body });
-        const started = await readApiJson(start, 'Could not start the paper batch');
-        setBatchId(started.batch_id);
+      const body = new FormData();
+      body.append('kb_id', selectedKb);
+      answerFiles.forEach((file) => body.append('files', file));
+      const start = await apiFetch(`${API}/prepare-batch`, { method: 'POST', body });
+      const started = await readApiJson(start, 'Could not start the paper batch');
+      setBatchId(started.batch_id);
 
-        let batchState;
-        do {
-          await new Promise((resolve) => setTimeout(resolve, 1400));
-          const statusRes = await apiFetch(`${API}/batches/${started.batch_id}`);
-          batchState = await readApiJson(statusRes, 'Could not read paper batch progress');
-          const finished = (batchState.items || []).filter((item) => item.prepared || item.error).length;
-          setBatchProgress({ done: finished, total: answerFiles.length, items: batchState.items || [] });
-          setBusyAction(`Reading & detecting question margins in parallel: ${finished} of ${answerFiles.length} scripts ready...`);
-        } while (batchState.status === 'preparing');
+      let batchState;
+      do {
+        await new Promise((resolve) => setTimeout(resolve, 1400));
+        const statusRes = await apiFetch(`${API}/batches/${started.batch_id}`);
+        batchState = await readApiJson(statusRes, 'Could not read paper batch progress');
+        const finished = (batchState.items || []).filter((item) => item.prepared || item.error).length;
+        setBatchProgress({ done: finished, total: answerFiles.length, items: batchState.items || [] });
+        setBusyAction(`Reading & detecting question margins in parallel: ${finished} of ${answerFiles.length} scripts ready...`);
+      } while (batchState.status === 'preparing');
 
-        const ready = (batchState.items || []).filter((item) => item.prepared).map((item) => item.prepared);
-        const failed = (batchState.items || []).filter((item) => item.error).map((item) => ({ student: item.student, error: item.error }));
-        setPreparedBatch(ready);
-        setBatchFailures(failed);
-        const nextMaps = Object.fromEntries(ready.map((item) => [item.prepared_id, suggestedMappings(item)]));
-        setBatchMappings(nextMaps);
-        if (!ready.length) {
-          throw new Error(failed.map((item) => `${item.student}: ${item.error}`).join('\n') || 'No scripts could be prepared.');
-        }
-        setPrepared(ready[0]);
-        setMappings(nextMaps[ready[0].prepared_id] || {});
+      const ready = (batchState.items || []).filter((item) => item.prepared).map((item) => item.prepared);
+      const failed = (batchState.items || []).filter((item) => item.error).map((item) => ({ student: item.student, error: item.error }));
+      setPreparedBatch(ready);
+      setBatchFailures(failed);
+      const nextMaps = Object.fromEntries(ready.map((item) => [item.prepared_id, suggestedMappings(item)]));
+      setBatchMappings(nextMaps);
+      if (!ready.length) {
+        throw new Error(failed.map((item) => `${item.student}: ${item.error}`).join('\n') || 'No scripts could be prepared.');
       }
+      setPrepared(ready[0]);
+      setMappings(nextMaps[ready[0].prepared_id] || {});
     } catch (err) {
       setError(err.message);
     } finally {
@@ -397,7 +387,7 @@ function App() {
     setError('');
 
     try {
-      if (preparedBatch.length > 1 && batchId) {
+      if (preparedBatch.length > 0 && batchId) {
         const items = preparedBatch.map((paper) => {
           const paperMappings = paper.prepared_id === prepared.prepared_id
             ? mappings
@@ -415,15 +405,13 @@ function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ items }),
         });
-        const started = await start.json();
-        if (!start.ok) throw new Error(started.detail || 'Could not start batch grading.');
+        const started = await readApiJson(start, 'Could not start batch grading');
 
         let batchState;
         do {
           await new Promise((resolve) => setTimeout(resolve, 1200));
           const response = await apiFetch(`${API}/batches/${batchId}`);
-          batchState = await response.json();
-          if (!response.ok) throw new Error(batchState.detail || 'Could not read grading progress.');
+          batchState = await readApiJson(response, 'Could not read grading progress');
           const completed = (batchState.items || []).filter((item) => item.status === 'complete' || item.status === 'grading_failed').length;
           setBatchProgress({ done: completed, total: items.length, items: batchState.items || [] });
           setBusyAction(`Grading ${items.length} scripts in parallel: ${completed} of ${items.length} complete...`);
@@ -435,7 +423,8 @@ function App() {
         setBatchResults(completedResults);
         setResult(completedResults[0]);
         setBatchFailures((current) => [...current, ...failed.map((item) => ({ student: item.student, error: item.error || `Status: ${item.status}` }))]);
-        setSuccessMsg(`Parallel grading complete for ${completedResults.length} scripts.`);
+        const completedCount = completedResults.length;
+        setSuccessMsg(`Parallel grading complete for ${completedCount} script${completedCount === 1 ? '' : 's'}.`);
       } else {
         const res = await apiFetch(`${API}/evaluate`, {
           method: 'POST',

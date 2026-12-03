@@ -16,7 +16,7 @@ from ai_service import generate as gemini_generate, json_config, single_flight
 from cloud_store import cache_get, cache_put
 
 OCR_VERSION = "gemini-geometric-reconcile-v7"
-OCR_PAGE_WORKERS = max(4, min(24, int(os.getenv("OCR_PARALLEL_PAGES", "16"))))
+OCR_PAGE_WORKERS = max(1, min(24, int(os.getenv("OCR_PARALLEL_PAGES", "16"))))
 _OCR_PAGE_POOL = ThreadPoolExecutor(max_workers=OCR_PAGE_WORKERS, thread_name_prefix="gradecraft-ocr-page")
 
 _SEGMENT_ITEM_SCHEMA = {
