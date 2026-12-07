@@ -12,11 +12,13 @@ import {
   FileText,
   GraduationCap,
   History,
+  Layers,
   LoaderCircle,
   Menu,
   Plus,
   ShieldCheck,
   Target,
+  Trash2,
   X,
 } from 'lucide-react';
 import './index.css';
@@ -38,31 +40,92 @@ import { HistoryView, SchemesView } from '@/components/LibraryViews';
 
 const API = '/api';
 const SESSION_STORAGE_KEY = 'gradecraft-anonymous-session-v1';
+const TRANSIENT_HTTP_STATUS = new Set([502, 503, 504]);
 let sessionTokenPromise;
 
-async function getSessionToken() {
-  let token = window.localStorage.getItem(SESSION_STORAGE_KEY);
-  if (token) return token;
+async function parseApiResponse(response, fallbackMsg = 'Unexpected server response.') {
+  const raw = await response.text();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    if (TRANSIENT_HTTP_STATUS.has(response.status)) {
+      throw new Error(`Server is waking up or timed out cleanly (HTTP ${response.status}). Please retry.`);
+    }
+    throw new Error(`${fallbackMsg} (HTTP ${response.status})`);
+  }
+}
+
+async function getSessionToken(forceRefresh = false) {
+  if (forceRefresh) {
+    window.localStorage.removeItem(SESSION_STORAGE_KEY);
+  }
+  const existing = window.localStorage.getItem(SESSION_STORAGE_KEY);
+  if (existing) return existing;
+
   if (!sessionTokenPromise) {
-    sessionTokenPromise = window.fetch(`${API}/session`, { method: 'POST' })
-      .then(async (response) => {
-        const data = await response.json();
-        if (!response.ok || !data.session_token) {
-          throw new Error(data.detail || 'Could not create a private GradeCraft workspace.');
+    sessionTokenPromise = (async () => {
+      let lastErr;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const response = await window.fetch(`${API}/session`, { method: 'POST' });
+          const data = await parseApiResponse(response, 'Could not reach GradeCraft session endpoint');
+          if (!response.ok || !data.session_token) {
+            throw new Error(data.detail || 'Could not create a private GradeCraft workspace.');
+          }
+          window.localStorage.setItem(SESSION_STORAGE_KEY, data.session_token);
+          return data.session_token;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+          }
         }
-        window.localStorage.setItem(SESSION_STORAGE_KEY, data.session_token);
-        return data.session_token;
-      })
-      .finally(() => { sessionTokenPromise = undefined; });
+      }
+      throw lastErr || new Error('Could not initialize GradeCraft session.');
+    })().finally(() => {
+      sessionTokenPromise = undefined;
+    });
   }
   return sessionTokenPromise;
 }
 
 async function apiFetch(url, options = {}) {
-  const token = await getSessionToken();
-  const headers = new Headers(options.headers || {});
-  headers.set('Authorization', `Bearer ${token}`);
-  return window.fetch(url, { ...options, headers });
+  const method = (options.method || 'GET').toUpperCase();
+  const canRetryTransient = method === 'GET' || method === 'HEAD';
+  let token = await getSessionToken(false);
+
+  const sendWith = async (bearer) => {
+    const headers = new Headers(options.headers || {});
+    headers.set('Authorization', `Bearer ${bearer}`);
+    return window.fetch(url, { ...options, headers });
+  };
+
+  let response;
+  for (let attempt = 0; attempt < (canRetryTransient ? 3 : 1); attempt += 1) {
+    try {
+      response = await sendWith(token);
+      if (canRetryTransient && TRANSIENT_HTTP_STATUS.has(response.status) && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 1400 * (attempt + 1)));
+        continue;
+      }
+      break;
+    } catch (err) {
+      if (!canRetryTransient || err.name === 'AbortError' || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 1400 * (attempt + 1)));
+    }
+  }
+
+  // Self-heal once if Render redeploy/secret change invalidated the stored session token.
+  if (response && response.status === 401 && !(options.body instanceof FormData)) {
+    token = await getSessionToken(true);
+    response = await sendWith(token);
+  } else if (response && response.status === 401) {
+    await getSessionToken(true);
+    throw new Error('Your browser session expired cleanly after a server restart. Please retry your upload.');
+  }
+
+  return response;
 }
 
 function suggestedMappings(prepared) {
@@ -118,8 +181,17 @@ function App() {
   const [accuracyLoading, setAccuracyLoading] = useState(false);
 
   const [showAddKb, setShowAddKb] = useState(false);
+  const [newKbMode, setNewKbMode] = useState('scheme'); // 'scheme' | 'textbook'
   const [newKbName, setNewKbName] = useState('');
   const [newKbFile, setNewKbFile] = useState(null);
+  const [newKbTextbookFiles, setNewKbTextbookFiles] = useState([]);
+  const [newKbPartTitles, setNewKbPartTitles] = useState({});
+
+  const [managePartsKb, setManagePartsKb] = useState(null);
+  const [newPartFiles, setNewPartFiles] = useState([]);
+  const [newPartTitles, setNewPartTitles] = useState({});
+  const [partsBusy, setPartsBusy] = useState(false);
+  const [partsStage, setPartsStage] = useState('');
 
   useEffect(() => {
     if (!busy) return;
@@ -143,21 +215,95 @@ function App() {
     }
   };
 
+  const pollBatchUntilDone = async (activeBatchId, mode, expectedTotal) => {
+    let consecutiveErrors = 0;
+    let batchState;
+    while (true) {
+      await new Promise((resolve) => setTimeout(resolve, 1400));
+      try {
+        const statusRes = await apiFetch(`${API}/batches/${activeBatchId}`);
+        batchState = await parseApiResponse(statusRes, 'Could not read batch progress');
+        if (!statusRes.ok) {
+          throw new Error(batchState.detail || 'Could not read batch progress.');
+        }
+        consecutiveErrors = 0;
+      } catch (err) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 1200 * consecutiveErrors));
+        continue;
+      }
+
+      const items = batchState.items || [];
+      const total = items.length || expectedTotal || 1;
+      if (mode === 'preparing') {
+        const finished = items.filter((item) => item.prepared || item.error).length;
+        setBatchProgress({ done: finished, total, items });
+        setBusyAction(
+          total > 1
+            ? `Reading & detecting question margins in parallel: ${finished} of ${total} scripts ready...`
+            : `Reading script & matching question margins (${items[0]?.status || 'processing'})...`
+        );
+        if (batchState.status !== 'preparing') break;
+      } else {
+        const completed = items.filter((item) => item.status === 'complete' || item.status === 'grading_failed').length;
+        setBatchProgress({ done: completed, total, items });
+        setBusyAction(
+          total > 1
+            ? `Grading ${total} scripts in parallel: ${completed} of ${total} complete...`
+            : `Evaluating criteria & generating PDF report (${items[0]?.status || 'grading'})...`
+        );
+        if (batchState.status !== 'grading' && batchState.status !== 'preparing') break;
+      }
+    }
+    return batchState;
+  };
+
+  const pollKbJob = async (jobId, onStage) => {
+    let consecutiveErrors = 0;
+    while (true) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      let job;
+      try {
+        const res = await apiFetch(`${API}/kb-jobs/${jobId}`);
+        job = await parseApiResponse(res, 'Could not read extraction job status');
+        if (!res.ok) throw new Error(job.detail || 'Could not read extraction job status.');
+        consecutiveErrors = 0;
+      } catch (err) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 1200 * consecutiveErrors));
+        continue;
+      }
+      if (onStage) {
+        onStage(job.stage || 'Extracting content...', job.done_parts, job.total_parts);
+      }
+      if (job.status === 'complete') return job;
+      if (job.status === 'failed') {
+        throw new Error(job.error || 'Reference/textbook extraction failed.');
+      }
+    }
+  };
+
   const refreshData = async (restoreReview = false) => {
     try {
-      const [kbRes, healthRes, prepRes, histRes, accRes] = await Promise.all([
+      const [kbRes, healthRes, prepRes, histRes, accRes, activeBatchesRes] = await Promise.all([
         apiFetch(`${API}/knowledge-bases`),
         apiFetch(`${API}/health`),
         apiFetch(`${API}/prepared`),
         apiFetch(`${API}/results`),
         apiFetch(`${API}/accuracy`),
+        restoreReview ? apiFetch(`${API}/batches/active`).catch(() => null) : Promise.resolve(null),
       ]);
 
-      const kbData = await kbRes.json().catch(() => []);
-      const healthData = await healthRes.json().catch(() => null);
-      const prepData = prepRes.ok ? await prepRes.json().catch(() => []) : [];
-      const histData = histRes.ok ? await histRes.json().catch(() => []) : [];
-      const accData = accRes.ok ? await accRes.json().catch(() => null) : null;
+      const kbData = await parseApiResponse(kbRes).catch(() => []);
+      const healthData = await parseApiResponse(healthRes).catch(() => null);
+      const prepData = prepRes.ok ? await parseApiResponse(prepRes).catch(() => []) : [];
+      const histData = histRes.ok ? await parseApiResponse(histRes).catch(() => []) : [];
+      const accData = accRes.ok ? await parseApiResponse(accRes).catch(() => null) : null;
+      const activeBatches = activeBatchesRes && activeBatchesRes.ok
+        ? await parseApiResponse(activeBatchesRes).catch(() => [])
+        : [];
 
       setHealth(healthData);
       if (accData) setAccuracy(accData);
@@ -165,10 +311,49 @@ function App() {
       if (Array.isArray(kbData)) {
         setBases(kbData);
         setSelectedKb((curr) => (kbData.some((b) => b.id === curr) ? curr : kbData[0]?.id || ''));
+        setManagePartsKb((curr) => (curr ? kbData.find((b) => b.id === curr.id) || null : null));
       }
 
       if (Array.isArray(histData)) {
         setHistory(histData);
+      }
+
+      if (restoreReview && Array.isArray(activeBatches) && activeBatches.length > 0) {
+        const running = activeBatches[0];
+        const phase = running.phase === 'grading' ? 'grading' : 'preparing';
+        setBatchId(running.batch_id);
+        setBusy(true);
+        setBusyAction(`Resuming background ${phase} batch...`);
+        setBatchProgress({ done: 0, total: running.items?.length || 1, items: running.items || [] });
+        try {
+          const finalState = await pollBatchUntilDone(running.batch_id, phase, running.items?.length || 1);
+          if (phase === 'preparing') {
+            const ready = (finalState.items || []).filter((item) => item.prepared).map((item) => item.prepared);
+            const failed = (finalState.items || []).filter((item) => item.error).map((item) => ({ student: item.student, error: item.error }));
+            setPreparedBatch(ready);
+            setBatchFailures(failed);
+            const nextMaps = Object.fromEntries(ready.map((item) => [item.prepared_id, suggestedMappings(item)]));
+            setBatchMappings(nextMaps);
+            if (ready.length) {
+              setPrepared(ready[0]);
+              setMappings(nextMaps[ready[0].prepared_id] || {});
+            }
+          } else {
+            const completedResults = (finalState.items || []).map((item) => item.result).filter(Boolean);
+            if (completedResults.length) {
+              setBatchResults(completedResults);
+              setResult(completedResults[0]);
+            }
+            apiFetch(`${API}/results`).then((r) => parseApiResponse(r)).then((items) => { if (Array.isArray(items)) setHistory(items); }).catch(() => {});
+            fetchAccuracy();
+          }
+        } catch (err) {
+          setError(err.message);
+        } finally {
+          setBusy(false);
+          setBatchProgress({ done: 0, total: 0, items: [] });
+        }
+        return;
       }
 
       if (restoreReview && Array.isArray(prepData) && prepData.length > 0) {
@@ -178,7 +363,7 @@ function App() {
         if (savedReview.batch_id) {
           const batchRes = await apiFetch(`${API}/batches/${savedReview.batch_id}`);
           if (batchRes.ok) {
-            const batchData = await batchRes.json();
+            const batchData = await parseApiResponse(batchRes);
             restoredBatch = (batchData.items || []).filter((item) => item.prepared).map((item) => item.prepared);
             restoredFailures = (batchData.items || []).filter((item) => item.error).map((item) => ({ student: item.student, error: item.error }));
             setBatchId(savedReview.batch_id);
@@ -246,33 +431,127 @@ function App() {
 
   const handleUploadKb = async (e) => {
     e.preventDefault();
-    if (!newKbName.trim() || !newKbFile) return;
+    if (!newKbName.trim()) return;
+    if (newKbMode === 'scheme' && !newKbFile) return;
+    if (newKbMode === 'textbook' && !newKbTextbookFiles.length) return;
 
     setBusy(true);
-    setBusyAction('Reading and indexing marking scheme with Gemini...');
+    setBusyAction(
+      newKbMode === 'textbook'
+        ? 'Uploading & indexing textbook parts...'
+        : 'Uploading & indexing marking scheme...'
+    );
     setBatchProgress({ done: 0, total: 0, items: [] });
     setError('');
 
     try {
       const body = new FormData();
       body.append('name', newKbName.trim());
-      body.append('file', newKbFile);
+      body.append('source_type', newKbMode);
+      body.append('async_job', '1');
+      if (newKbMode === 'scheme' && newKbFile) {
+        body.append('file', newKbFile);
+      }
+      if (newKbTextbookFiles.length > 0) {
+        newKbTextbookFiles.forEach((f) => body.append('textbook_files', f));
+        body.append(
+          'part_titles',
+          JSON.stringify(newKbTextbookFiles.map((f, idx) => newKbPartTitles[idx] || f.name.replace(/\.[^.]+$/, '')))
+        );
+      }
 
       const res = await apiFetch(`${API}/knowledge-bases`, { method: 'POST', body });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to add marking scheme.');
+      const data = await parseApiResponse(res, 'Failed to upload reference material');
+      if (!res.ok) throw new Error(data.detail || 'Failed to add scheme or textbook.');
+
+      let kbPayload = data.kb || (data.id && data.name ? data : null);
+      if (data.status && data.status !== 'complete' && data.job_id) {
+        const total = Math.max(1, (newKbMode === 'scheme' ? 1 : 0) + newKbTextbookFiles.length);
+        const doneJob = await pollKbJob(data.job_id, (stage, doneParts, totalParts) => {
+          setBusyAction(stage);
+          setBatchProgress({ done: doneParts || 0, total: totalParts || total, items: [] });
+        });
+        kbPayload = doneJob.kb || { id: data.kb_id, name: newKbName.trim() };
+      }
 
       await refreshData();
-      setSelectedKb(data.id);
+      if (kbPayload?.id) setSelectedKb(kbPayload.id);
       setShowAddKb(false);
       setNewKbName('');
       setNewKbFile(null);
-      setSuccessMsg(`Marking scheme "${data.name}" saved.`);
+      setNewKbTextbookFiles([]);
+      setNewKbPartTitles({});
+      setSuccessMsg(
+        newKbMode === 'textbook'
+          ? `Textbook "${kbPayload?.name || newKbName.trim()}" indexed cleanly.`
+          : `Reference "${kbPayload?.name || newKbName.trim()}" saved.`
+      );
       setTimeout(() => setSuccessMsg(''), 4000);
     } catch (err) {
       setError(err.message);
     } finally {
       setBusy(false);
+      setBatchProgress({ done: 0, total: 0, items: [] });
+    }
+  };
+
+  const handleAddTextbookParts = async (e) => {
+    e.preventDefault();
+    if (!managePartsKb?.id || !newPartFiles.length) return;
+    setPartsBusy(true);
+    setPartsStage('Uploading textbook part(s) to workspace storage...');
+    setError('');
+    try {
+      const body = new FormData();
+      body.append('async_job', '1');
+      newPartFiles.forEach((f) => body.append('files', f));
+      body.append(
+        'part_titles',
+        JSON.stringify(newPartFiles.map((f, idx) => newPartTitles[idx] || f.name.replace(/\.[^.]+$/, '')))
+      );
+
+      const res = await apiFetch(`${API}/knowledge-bases/${managePartsKb.id}/parts`, { method: 'POST', body });
+      const data = await parseApiResponse(res, 'Failed to attach textbook parts');
+      if (!res.ok) throw new Error(data.detail || 'Could not attach textbook parts.');
+
+      if (data.status && data.status !== 'complete' && data.job_id) {
+        const doneJob = await pollKbJob(data.job_id, (stage) => setPartsStage(stage));
+        if (doneJob.kb) setManagePartsKb(doneJob.kb);
+      } else if (data.id) {
+        setManagePartsKb(data);
+      }
+      await refreshData();
+      setNewPartFiles([]);
+      setNewPartTitles({});
+      setPartsStage('');
+      setSuccessMsg(`Attached ${newPartFiles.length} textbook part${newPartFiles.length > 1 ? 's' : ''} cleanly.`);
+      setTimeout(() => setSuccessMsg(''), 4000);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPartsBusy(false);
+      setPartsStage('');
+    }
+  };
+
+  const handleDeleteTextbookPart = async (kbId, partId) => {
+    if (!kbId || !partId || partsBusy) return;
+    setPartsBusy(true);
+    setPartsStage('Removing textbook part...');
+    setError('');
+    try {
+      const res = await apiFetch(`${API}/knowledge-bases/${kbId}/parts/${partId}`, { method: 'DELETE' });
+      const data = await parseApiResponse(res, 'Could not remove textbook part');
+      if (!res.ok) throw new Error(data.detail || 'Could not remove textbook part.');
+      if (data.id) setManagePartsKb(data);
+      await refreshData();
+      setSuccessMsg('Textbook part removed.');
+      setTimeout(() => setSuccessMsg(''), 3500);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setPartsBusy(false);
+      setPartsStage('');
     }
   };
 
@@ -288,12 +567,12 @@ function App() {
   const handleDrop = (e) => {
     e.preventDefault();
     setDragging(false);
-    const maxParallel = health?.max_parallel_scripts || 10;
+    const maxBatch = health?.max_batch_scripts || health?.max_parallel_scripts || 10;
     const files = Array.from(e.dataTransfer.files || []);
     if (files.length && files.every((file) => file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))) {
-      if (files.length > maxParallel) {
-        setError(`Selected the first ${maxParallel} PDFs (max batch size).`);
-        setAnswerFiles(files.slice(0, maxParallel));
+      if (files.length > maxBatch) {
+        setError(`Selected the first ${maxBatch} PDFs (max batch size).`);
+        setAnswerFiles(files.slice(0, maxBatch));
       } else {
         setAnswerFiles(files);
         setError('');
@@ -308,7 +587,7 @@ function App() {
     if (!answerFiles.length || !selectedKb) return;
 
     setBusy(true);
-    setBusyAction('Running Gemini OCR & geometric left-margin detection...');
+    setBusyAction('Uploading booklets & starting Gemini OCR pipeline...');
     setBatchProgress({ done: 0, total: answerFiles.length, items: [] });
     setError('');
     setResult(null);
@@ -320,47 +599,26 @@ function App() {
     setBatchId('');
 
     try {
-      if (answerFiles.length === 1) {
-        const body = new FormData();
-        body.append('kb_id', selectedKb);
-        body.append('file', answerFiles[0]);
-        const res = await apiFetch(`${API}/prepare`, { method: 'POST', body });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Could not recognize question labels in student paper.');
-        setPrepared(data);
-        setMappings(suggestedMappings(data));
-      } else {
-        const body = new FormData();
-        body.append('kb_id', selectedKb);
-        answerFiles.forEach((file) => body.append('files', file));
-        const start = await apiFetch(`${API}/prepare-batch`, { method: 'POST', body });
-        const started = await start.json();
-        if (!start.ok) throw new Error(started.detail || 'Could not start the paper batch.');
-        setBatchId(started.batch_id);
+      const body = new FormData();
+      body.append('kb_id', selectedKb);
+      answerFiles.forEach((file) => body.append('files', file));
+      const start = await apiFetch(`${API}/prepare-batch`, { method: 'POST', body });
+      const started = await parseApiResponse(start, 'Could not start OCR preparation');
+      if (!start.ok) throw new Error(started.detail || 'Could not start paper preparation.');
+      setBatchId(started.batch_id);
 
-        let batchState;
-        do {
-          await new Promise((resolve) => setTimeout(resolve, 1400));
-          const statusRes = await apiFetch(`${API}/batches/${started.batch_id}`);
-          batchState = await statusRes.json();
-          if (!statusRes.ok) throw new Error(batchState.detail || 'Could not read paper batch progress.');
-          const finished = (batchState.items || []).filter((item) => item.prepared || item.error).length;
-          setBatchProgress({ done: finished, total: answerFiles.length, items: batchState.items || [] });
-          setBusyAction(`Reading & detecting question margins in parallel: ${finished} of ${answerFiles.length} scripts ready...`);
-        } while (batchState.status === 'preparing');
-
-        const ready = (batchState.items || []).filter((item) => item.prepared).map((item) => item.prepared);
-        const failed = (batchState.items || []).filter((item) => item.error).map((item) => ({ student: item.student, error: item.error }));
-        setPreparedBatch(ready);
-        setBatchFailures(failed);
-        const nextMaps = Object.fromEntries(ready.map((item) => [item.prepared_id, suggestedMappings(item)]));
-        setBatchMappings(nextMaps);
-        if (!ready.length) {
-          throw new Error(failed.map((item) => `${item.student}: ${item.error}`).join('\n') || 'No scripts could be prepared.');
-        }
-        setPrepared(ready[0]);
-        setMappings(nextMaps[ready[0].prepared_id] || {});
+      const batchState = await pollBatchUntilDone(started.batch_id, 'preparing', answerFiles.length);
+      const ready = (batchState.items || []).filter((item) => item.prepared).map((item) => item.prepared);
+      const failed = (batchState.items || []).filter((item) => item.error).map((item) => ({ student: item.student, error: item.error }));
+      setPreparedBatch(ready);
+      setBatchFailures(failed);
+      const nextMaps = Object.fromEntries(ready.map((item) => [item.prepared_id, suggestedMappings(item)]));
+      setBatchMappings(nextMaps);
+      if (!ready.length) {
+        throw new Error(failed.map((item) => `${item.student}: ${item.error}`).join('\n') || 'No scripts could be prepared.');
       }
+      setPrepared(ready[0]);
+      setMappings(nextMaps[ready[0].prepared_id] || {});
     } catch (err) {
       setError(err.message);
     } finally {
@@ -378,8 +636,9 @@ function App() {
     setError('');
 
     try {
-      if (preparedBatch.length > 1 && batchId) {
-        const items = preparedBatch.map((paper) => {
+      if (batchId) {
+        const targetPapers = preparedBatch.length ? preparedBatch : [prepared];
+        const items = targetPapers.map((paper) => {
           const paperMappings = paper.prepared_id === prepared.prepared_id
             ? mappings
             : (batchMappings[paper.prepared_id] || suggestedMappings(paper));
@@ -396,27 +655,21 @@ function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ items }),
         });
-        const started = await start.json();
+        const started = await parseApiResponse(start, 'Could not start evaluation');
         if (!start.ok) throw new Error(started.detail || 'Could not start batch grading.');
 
-        let batchState;
-        do {
-          await new Promise((resolve) => setTimeout(resolve, 1200));
-          const response = await apiFetch(`${API}/batches/${batchId}`);
-          batchState = await response.json();
-          if (!response.ok) throw new Error(batchState.detail || 'Could not read grading progress.');
-          const completed = (batchState.items || []).filter((item) => item.status === 'complete' || item.status === 'grading_failed').length;
-          setBatchProgress({ done: completed, total: items.length, items: batchState.items || [] });
-          setBusyAction(`Grading ${items.length} scripts in parallel: ${completed} of ${items.length} complete...`);
-        } while (batchState.status === 'grading' || batchState.status === 'preparing');
-
+        const batchState = await pollBatchUntilDone(batchId, 'grading', items.length);
         const completedResults = (batchState.items || []).map((item) => item.result).filter(Boolean);
         const failed = (batchState.items || []).filter((item) => item.status !== 'complete');
         if (!completedResults.length) throw new Error(failed.map((item) => `${item.student}: ${item.error}`).join('\n') || 'No scripts completed grading.');
-        setBatchResults(completedResults);
+        setBatchResults(completedResults.length > 1 ? completedResults : []);
         setResult(completedResults[0]);
         setBatchFailures((current) => [...current, ...failed.map((item) => ({ student: item.student, error: item.error || `Status: ${item.status}` }))]);
-        setSuccessMsg(`Parallel grading complete for ${completedResults.length} scripts.`);
+        setSuccessMsg(
+          completedResults.length > 1
+            ? `Parallel grading complete for ${completedResults.length} scripts.`
+            : 'Grading complete! Review the detailed rubric breakdown below.'
+        );
       } else {
         const res = await apiFetch(`${API}/evaluate`, {
           method: 'POST',
@@ -429,7 +682,7 @@ function App() {
             })),
           }),
         });
-        const data = await res.json();
+        const data = await parseApiResponse(res, 'Evaluation failed');
         if (!res.ok) throw new Error(data.detail || 'Evaluation failed.');
         setResult(data);
         setBatchResults([]);
@@ -568,7 +821,7 @@ function App() {
       badge: accuracy?.overall_accuracy_pct != null ? `${accuracy.overall_accuracy_pct}%` : null,
     },
     { id: 'history', label: 'Grading History', icon: History, count: history.length || null },
-    { id: 'knowledge', label: 'Marking Schemes', icon: BookOpen, count: bases.length },
+    { id: 'knowledge', label: 'Schemes & Textbooks', icon: BookOpen, count: bases.length },
   ];
 
   const batchPct = batchProgress.total
@@ -660,10 +913,10 @@ function App() {
           })}
         </nav>
 
-        {/* Active Schemes Quick Drawer */}
+        {/* Active Schemes & Textbooks Quick Drawer */}
         <div className="mt-6 flex flex-1 flex-col min-h-0">
           <div className="px-2 pb-2 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">
-            Active Schemes
+            Active References
           </div>
           <div className="flex-1 space-y-1 overflow-y-auto pr-1">
             {bases.map((b) => {
@@ -680,7 +933,7 @@ function App() {
                     setPrepared(null);
                     setMappings({});
                   }}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
                     selected
                       ? 'bg-white/10 text-white font-semibold'
                       : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
@@ -688,12 +941,17 @@ function App() {
                 >
                   <BookOpen className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
                   <span className="truncate flex-1">{b.name}</span>
+                  {b.parts_count > 0 && (
+                    <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 font-code text-[9px] font-semibold text-indigo-300">
+                      {b.parts_count}TB
+                    </span>
+                  )}
                   {selected && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />}
                 </button>
               );
             })}
             {!bases.length && (
-              <div className="px-2.5 py-2 text-xs text-slate-500">No schemes added yet.</div>
+              <div className="px-2.5 py-2 text-xs text-slate-500">No schemes or textbooks added.</div>
             )}
           </div>
 
@@ -706,7 +964,7 @@ function App() {
             className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-white/15 bg-white/[0.03] px-3 py-2 text-xs font-semibold text-slate-200 transition-colors hover:border-indigo-400/50 hover:bg-indigo-500/10 cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Add Marking Scheme</span>
+            <span>Add Scheme / Textbook</span>
           </button>
         </div>
 
@@ -721,7 +979,7 @@ function App() {
           </div>
           <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
             {health?.ready
-              ? `Gemini Vision + AIMD Gate (${health.max_parallel_scripts || 10} scripts parallel)`
+              ? `Gemini Vision + Textbook RAG (${health.max_parallel_scripts || 5} concurrent · up to ${health.max_batch_scripts || 10} batch)`
               : health?.error || 'Configure Gemini & Supabase in .env'}
           </p>
         </div>
@@ -747,7 +1005,7 @@ function App() {
                 {activeTab === 'studio' && 'Evaluation Studio'}
                 {activeTab === 'accuracy' && 'Accuracy & Audit Telemetry'}
                 {activeTab === 'history' && 'Grading History'}
-                {activeTab === 'knowledge' && 'Marking Schemes'}
+                {activeTab === 'knowledge' && 'Schemes & Textbooks'}
               </span>
             </div>
           </div>
@@ -902,6 +1160,12 @@ function App() {
                       setShowAddKb(true);
                       setError('');
                     }}
+                    onManageParts={(kbObj) => {
+                      setManagePartsKb(kbObj);
+                      setNewPartFiles([]);
+                      setNewPartTitles({});
+                      setError('');
+                    }}
                     onSubmit={handlePreparePaper}
                     busy={busy}
                     history={history}
@@ -911,7 +1175,7 @@ function App() {
                       setBatchResults([]);
                       setPrepared(null);
                     }}
-                    maxParallel={health?.max_parallel_scripts || 10}
+                    maxParallel={health?.max_batch_scripts || health?.max_parallel_scripts || 10}
                     onError={setError}
                   />
                 )}
@@ -997,6 +1261,12 @@ function App() {
                     setShowAddKb(true);
                     setError('');
                   }}
+                  onManageParts={(kbObj) => {
+                    setManagePartsKb(kbObj);
+                    setNewPartFiles([]);
+                    setNewPartTitles({});
+                    setError('');
+                  }}
                   onUseScheme={(kbId) => {
                     setSelectedKb(kbId);
                     setActiveTab('studio');
@@ -1019,32 +1289,57 @@ function App() {
           </div>
           <div className="inline-flex items-center gap-1.5">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-            <span>Gemini Vision + Supabase · Examiner Verified</span>
+            <span>Gemini Vision + Textbook RAG · Examiner Verified</span>
           </div>
         </footer>
       </main>
 
-      {/* Add Marking Scheme Modal (Radix Dialog) */}
-      <Dialog open={showAddKb} onOpenChange={setShowAddKb}>
-        <DialogContent>
+      {/* Add Scheme or Textbook Modal (Radix Dialog) */}
+      <Dialog open={showAddKb} onOpenChange={(open) => { if (!busy) setShowAddKb(open); }}>
+        <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 border border-indigo-100 mb-2">
               <BookOpen className="h-5 w-5" />
             </div>
-            <DialogTitle>Add Marking Scheme</DialogTitle>
+            <DialogTitle>Add Marking Scheme or Textbook</DialogTitle>
             <DialogDescription>
-              Upload an official solution key or rubric PDF/text file for GradeCraft to grade against.
+              Create a marking scheme key (with optional textbook parts), or upload multi-part textbook chapters directly.
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleUploadKb} className="mt-4 space-y-4">
+            <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1">
+              <button
+                type="button"
+                onClick={() => setNewKbMode('scheme')}
+                className={`rounded-lg px-3 py-2 text-xs font-bold transition-all cursor-pointer ${
+                  newKbMode === 'scheme'
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                Marking Scheme (+ Textbook)
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewKbMode('textbook')}
+                className={`rounded-lg px-3 py-2 text-xs font-bold transition-all cursor-pointer ${
+                  newKbMode === 'textbook'
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                Textbook Parts Only
+              </button>
+            </div>
+
             <div className="space-y-1.5">
               <label htmlFor="kb-name-input" className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Scheme Name / Subject Code
+                {newKbMode === 'textbook' ? 'Subject / Textbook Library Name' : 'Scheme Name / Subject Code'}
               </label>
               <Input
                 id="kb-name-input"
-                placeholder="e.g. NLP BAI601 — IAT 1"
+                placeholder={newKbMode === 'textbook' ? 'e.g. Jurafsky & Martin — NLP Textbook' : 'e.g. NLP BAI601 — IAT 1'}
                 value={newKbName}
                 onChange={(e) => setNewKbName(e.target.value)}
                 required
@@ -1052,62 +1347,282 @@ function App() {
               />
             </div>
 
-            <div className="space-y-1.5">
+            {newKbMode === 'scheme' && (
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  Solution Key / Question Paper (PDF or TXT)
+                </span>
+                <label
+                  htmlFor="kb-file-input"
+                  className={`flex items-center gap-3 rounded-2xl border-2 border-dashed p-4 text-xs transition-colors cursor-pointer ${
+                    newKbFile
+                      ? 'border-emerald-300 bg-emerald-50/50 text-emerald-900'
+                      : 'border-slate-200 bg-slate-50/60 text-slate-600 hover:border-indigo-300'
+                  }`}
+                >
+                  <input
+                    id="kb-file-input"
+                    type="file"
+                    accept="application/pdf,.pdf,text/plain,.txt"
+                    hidden
+                    onChange={(e) => {
+                      setNewKbFile(e.target.files?.[0] || null);
+                      e.target.value = '';
+                    }}
+                  />
+                  {newKbFile ? (
+                    <>
+                      <FileText className="h-5 w-5 text-emerald-600 shrink-0" />
+                      <span className="font-semibold truncate flex-1">{newKbFile.name}</span>
+                      <Check className="h-4 w-4 text-emerald-600 shrink-0" />
+                    </>
+                  ) : (
+                    <>
+                      <CloudUpload className="h-5 w-5 text-indigo-600 shrink-0" />
+                      <span>
+                        <strong>Click to select PDF/TXT</strong> solution key or question paper
+                      </span>
+                    </>
+                  )}
+                </label>
+              </div>
+            )}
+
+            <div className="space-y-2">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                Solution Key PDF or Text File
+                {newKbMode === 'textbook'
+                  ? 'Textbook Parts / Chapters (1 to 10 PDF or TXT files)'
+                  : 'Optional Textbook Parts (Chapters / Modules · PDF or TXT)'}
               </span>
               <label
-                htmlFor="kb-file-input"
+                htmlFor="kb-tb-files-input"
                 className={`flex items-center gap-3 rounded-2xl border-2 border-dashed p-4 text-xs transition-colors cursor-pointer ${
-                  newKbFile
-                    ? 'border-emerald-300 bg-emerald-50/50 text-emerald-900'
+                  newKbTextbookFiles.length
+                    ? 'border-indigo-300 bg-indigo-50/40 text-indigo-950'
                     : 'border-slate-200 bg-slate-50/60 text-slate-600 hover:border-indigo-300'
                 }`}
               >
                 <input
-                  id="kb-file-input"
+                  id="kb-tb-files-input"
                   type="file"
                   accept="application/pdf,.pdf,text/plain,.txt"
+                  multiple
                   hidden
-                  onChange={(e) => setNewKbFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files || []).slice(0, 10);
+                    e.target.value = '';
+                    if (files.length) {
+                      setNewKbTextbookFiles((prev) => [...prev, ...files].slice(0, 10));
+                    }
+                  }}
                 />
-                {newKbFile ? (
-                  <>
-                    <FileText className="h-5 w-5 text-emerald-600 shrink-0" />
-                    <span className="font-semibold truncate flex-1">{newKbFile.name}</span>
-                    <Check className="h-4 w-4 text-emerald-600 shrink-0" />
-                  </>
-                ) : (
-                  <>
-                    <CloudUpload className="h-5 w-5 text-indigo-600 shrink-0" />
-                    <span>
-                      <strong>Click to select PDF/TXT</strong> solution key
-                    </span>
-                  </>
-                )}
+                <Layers className="h-5 w-5 text-indigo-600 shrink-0" />
+                <span>
+                  <strong>Add textbook part PDFs/TXTs</strong> (Module 1, Chapter 2, etc.)
+                </span>
               </label>
+
+              {newKbTextbookFiles.length > 0 && (
+                <div className="max-h-40 space-y-2 overflow-y-auto pr-1">
+                  {newKbTextbookFiles.map((file, idx) => (
+                    <div key={`${file.name}-${idx}`} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 p-2 text-xs">
+                      <span className="font-code text-[11px] font-bold text-indigo-600 shrink-0">P{idx + 1}</span>
+                      <Input
+                        value={newKbPartTitles[idx] ?? file.name.replace(/\.[^.]+$/, '')}
+                        onChange={(e) => setNewKbPartTitles((p) => ({ ...p, [idx]: e.target.value }))}
+                        placeholder="Part title"
+                        className="h-8 text-xs flex-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewKbTextbookFiles((prev) => prev.filter((_, i) => i !== idx));
+                          setNewKbPartTitles({});
+                        }}
+                        className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                        title="Remove part"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <Button
               type="submit"
               variant="indigo"
               size="lg"
-              disabled={!newKbName.trim() || !newKbFile || busy}
+              disabled={
+                !newKbName.trim() ||
+                busy ||
+                (newKbMode === 'scheme' && !newKbFile) ||
+                (newKbMode === 'textbook' && !newKbTextbookFiles.length)
+              }
               className="w-full"
             >
               {busy ? (
                 <>
                   <LoaderCircle className="h-4 w-4 animate-spin" />
-                  <span>Extracting Scheme...</span>
+                  <span>Indexing Reference...</span>
                 </>
               ) : (
                 <>
-                  <span>Save Marking Scheme</span>
+                  <span>{newKbMode === 'textbook' ? 'Save Textbook Library' : 'Save Scheme'}</span>
                   <ArrowRight className="h-4 w-4" />
                 </>
               )}
             </Button>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Manage Textbook Parts Modal */}
+      <Dialog open={!!managePartsKb} onOpenChange={(open) => { if (!open && !partsBusy) setManagePartsKb(null); }}>
+        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
+          {managePartsKb && (
+            <>
+              <DialogHeader>
+                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 border border-indigo-100 mb-2">
+                  <Layers className="h-5 w-5" />
+                </div>
+                <DialogTitle>Textbook Parts — {managePartsKb.name}</DialogTitle>
+                <DialogDescription>
+                  Attach textbook chapters or module PDFs. Both scheme criteria and textbook passages are indexed cleanly for grounded grading.
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="mt-4 space-y-5">
+                {/* Existing Parts */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Attached Parts ({managePartsKb.parts?.length || 0})
+                  </div>
+                  {managePartsKb.parts?.length > 0 ? (
+                    <div className="max-h-52 space-y-2 overflow-y-auto pr-1">
+                      {managePartsKb.parts.map((part) => {
+                        const disableRemove = !managePartsKb.has_scheme && managePartsKb.parts.length <= 1;
+                        return (
+                          <div
+                            key={part.id}
+                            className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <Badge variant="indigo" className="font-code text-[10px]">
+                                  Part {part.part_number}
+                                </Badge>
+                                <span className="font-bold text-slate-900 truncate">{part.title}</span>
+                              </div>
+                              <div className="mt-1 font-code text-[11px] text-slate-500 truncate">
+                                {part.filename} · {part.pages} pages · {part.chunk_count} sections ({part.extraction_mode})
+                              </div>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              disabled={partsBusy || disableRemove}
+                              onClick={() => handleDeleteTextbookPart(managePartsKb.id, part.id)}
+                              title={disableRemove ? 'Textbook library needs at least one part' : 'Remove part'}
+                              className="text-slate-400 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
+                      No textbook parts attached yet. Upload one or more parts below.
+                    </div>
+                  )}
+                </div>
+
+                {/* Upload New Parts */}
+                <form onSubmit={handleAddTextbookParts} className="space-y-3 border-t border-slate-200 pt-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Add More Textbook Parts (PDF or UTF-8 TXT)
+                  </div>
+                  <label
+                    htmlFor="manage-part-files"
+                    className="flex items-center gap-3 rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/60 p-4 text-xs text-slate-600 hover:border-indigo-300 cursor-pointer"
+                  >
+                    <input
+                      id="manage-part-files"
+                      type="file"
+                      accept="application/pdf,.pdf,text/plain,.txt"
+                      multiple
+                      hidden
+                      onChange={(e) => {
+                        const files = Array.from(e.target.files || []).slice(0, 10);
+                        e.target.value = '';
+                        if (files.length) setNewPartFiles((prev) => [...prev, ...files].slice(0, 10));
+                      }}
+                    />
+                    <CloudUpload className="h-5 w-5 text-indigo-600 shrink-0" />
+                    <span>
+                      <strong>Select 1 to 10 textbook parts</strong> (digital PDFs extract in seconds)
+                    </span>
+                  </label>
+
+                  {newPartFiles.length > 0 && (
+                    <div className="max-h-36 space-y-2 overflow-y-auto pr-1">
+                      {newPartFiles.map((file, idx) => (
+                        <div key={`${file.name}-${idx}`} className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white p-2 text-xs">
+                          <span className="font-code text-[11px] font-bold text-indigo-600 shrink-0">+{idx + 1}</span>
+                          <Input
+                            value={newPartTitles[idx] ?? file.name.replace(/\.[^.]+$/, '')}
+                            onChange={(e) => setNewPartTitles((p) => ({ ...p, [idx]: e.target.value }))}
+                            placeholder="Part title"
+                            className="h-8 text-xs flex-1"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNewPartFiles((prev) => prev.filter((_, i) => i !== idx));
+                              setNewPartTitles({});
+                            }}
+                            className="rounded p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {partsStage && (
+                    <div className="flex items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-medium text-indigo-900">
+                      <LoaderCircle className="h-4 w-4 animate-spin text-indigo-600 shrink-0" />
+                      <span>{partsStage}</span>
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2">
+                    <Button type="button" variant="outline" disabled={partsBusy} onClick={() => setManagePartsKb(null)}>
+                      Close
+                    </Button>
+                    <Button type="submit" variant="indigo" disabled={!newPartFiles.length || partsBusy}>
+                      {partsBusy ? (
+                        <>
+                          <LoaderCircle className="h-4 w-4 animate-spin" />
+                          <span>Extracting Parts...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>Attach {newPartFiles.length || ''} Part{newPartFiles.length === 1 ? '' : 's'}</span>
+                          <ArrowRight className="h-4 w-4" />
+                        </>
+                      )}
+                    </Button>
+                  </div>
+                </form>
+              </div>
+            </>
+          )}
         </DialogContent>
       </Dialog>
     </div>

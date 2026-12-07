@@ -220,24 +220,25 @@ export function HistoryView({
   );
 }
 
-export function SchemesView({ bases, onOpenAddKb, onUseScheme }) {
+export function SchemesView({ bases, onOpenAddKb, onManageParts, onUseScheme }) {
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-3xl font-extrabold tracking-tight text-slate-950">
-            Marking Scheme{' '}
+            Schemes &amp;{' '}
             <span className="font-editorial italic font-normal text-indigo-600 text-[36px]">
-              Library
-            </span>
+              Textbook
+            </span>{' '}
+            Library
           </h1>
           <p className="mt-1 text-sm text-slate-500">
-            Manage official answer keys, rubric splits, and model solutions in your workspace.
+            Manage marking schemes, question keys, and multi-part textbook chapters in your workspace.
           </p>
         </div>
         <Button variant="indigo" size="sm" onClick={onOpenAddKb}>
           <Plus className="h-3.5 w-3.5" />
-          <span>Add New Scheme</span>
+          <span>Add Scheme or Textbook</span>
         </Button>
       </div>
 
@@ -248,35 +249,63 @@ export function SchemesView({ bases, onOpenAddKb, onUseScheme }) {
           animate="show"
           className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3"
         >
-          {bases.map((b) => (
-            <motion.div key={b.id} variants={staggerItem}>
-              <Card className="h-full flex flex-col justify-between hover:border-indigo-200 hover:shadow-md">
-                <CardHeader>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
-                      <BookOpen className="h-5 w-5" />
+          {bases.map((b) => {
+            const isTextbook = b.source_type === 'textbook';
+            const isHybrid = b.source_type === 'hybrid';
+            const modeLabel = isHybrid
+              ? `Hybrid · ${b.parts_count} TB Part${b.parts_count > 1 ? 's' : ''}`
+              : isTextbook
+              ? `Textbook · ${b.parts_count} Part${b.parts_count !== 1 ? 's' : ''}`
+              : 'Marking Scheme';
+            return (
+              <motion.div key={b.id} variants={staggerItem}>
+                <Card className="h-full flex flex-col justify-between hover:border-indigo-200 hover:shadow-md">
+                  <CardHeader className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
+                        <BookOpen className="h-5 w-5" />
+                      </div>
+                      <Badge variant={isHybrid ? 'indigo' : isTextbook ? 'violet' : 'success'}>
+                        <Check className="h-3 w-3" /> {modeLabel}
+                      </Badge>
                     </div>
-                    <Badge variant="success">
-                      <Check className="h-3 w-3" /> Active
-                    </Badge>
-                  </div>
-                  <CardTitle className="mt-3 text-base">{b.name}</CardTitle>
-                  <p className="text-xs text-slate-500">
-                    {b.pages ? `${b.pages} Pages extracted` : 'Document stored'}
-                  </p>
-                </CardHeader>
-                <CardContent className="pt-0 flex items-center justify-between border-t border-slate-100 pt-4 mt-2">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-                    Supabase Storage
-                  </span>
-                  <Button variant="outline" size="sm" onClick={() => onUseScheme(b.id)}>
-                    Use Scheme
-                  </Button>
-                </CardContent>
-              </Card>
-            </motion.div>
-          ))}
+                    <CardTitle className="mt-1 text-base">{b.name}</CardTitle>
+                    <p className="text-xs text-slate-500">
+                      {b.pages ? `${b.pages} Total Pages` : 'Document stored'}
+                      {b.parts_count > 0 ? ` · ${b.textbook_pages || 0} textbook pages indexed` : ''}
+                    </p>
+                    {b.parts?.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-1">
+                        {b.parts.slice(0, 3).map((part) => (
+                          <span
+                            key={part.id}
+                            className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-700 truncate max-w-[160px]"
+                            title={`${part.title} (${part.pages}p · ${part.extraction_mode})`}
+                          >
+                            P{part.part_number}: {part.title}
+                          </span>
+                        ))}
+                        {b.parts.length > 3 && (
+                          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-medium text-slate-500">
+                            +{b.parts.length - 3} more
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </CardHeader>
+                  <CardContent className="pt-0 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4 mt-2">
+                    <Button variant="outline" size="sm" onClick={() => onManageParts(b)}>
+                      <Plus className="h-3 w-3 text-indigo-600" />
+                      <span>Textbook Parts</span>
+                    </Button>
+                    <Button variant="indigo" size="sm" onClick={() => onUseScheme(b.id)}>
+                      Use in Studio
+                    </Button>
+                  </CardContent>
+                </Card>
+              </motion.div>
+            );
+          })}
         </motion.div>
       ) : (
         <Card>
@@ -284,13 +313,13 @@ export function SchemesView({ bases, onOpenAddKb, onUseScheme }) {
             <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-600 border border-indigo-100">
               <BookOpen className="h-6 w-6" />
             </div>
-            <p className="mt-3 text-sm font-bold text-slate-900">No Marking Schemes Added Yet</p>
+            <p className="mt-3 text-sm font-bold text-slate-900">No Schemes or Textbooks Added Yet</p>
             <p className="mt-1 max-w-sm text-xs text-slate-500">
-              Upload your official solution key PDF or rubric file to begin parallel OCR and automated grading.
+              Upload a marking scheme key, or add multi-part textbook chapters for grounded evaluation.
             </p>
             <Button variant="indigo" size="sm" className="mt-4" onClick={onOpenAddKb}>
               <Plus className="h-3.5 w-3.5" />
-              <span>Upload Marking Scheme</span>
+              <span>Upload Scheme or Textbook</span>
             </Button>
           </CardContent>
         </Card>

@@ -10,18 +10,47 @@ from reportlab.lib.units import mm
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 
 
+def _register_unicode_font():
+    candidates = [
+        Path('C:/Windows/Fonts/arial.ttf'),
+        Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'),
+        Path('/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf'),
+        Path('/usr/share/fonts/TTF/DejaVuSans.ttf'),
+    ]
+    for font_path in candidates:
+        if font_path.is_file():
+            if 'GradeCraft' not in pdfmetrics.getRegisteredFontNames():
+                pdfmetrics.registerFont(TTFont('GradeCraft', str(font_path)))
+            return 'GradeCraft'
+    return None
+
+
+def _ascii_safe_text(text: str) -> str:
+    replacements = {
+        '→': '->', '←': '<-', '↔': '<->', '⇒': '=>',
+        '≥': '>=', '≤': '<=', '≠': '!=', '≈': '~=',
+        '×': 'x', '÷': '/', '±': '+/-', '·': '*', '•': '*',
+        '–': '-', '—': '-', '’': "'", '‘': "'", '“': '"', '”': '"',
+        '✓': '[ok]', '✗': '[x]', '∑': 'SUM', '∈': 'in',
+    }
+    for src, dst in replacements.items():
+        text = text.replace(src, dst)
+    return text.encode('latin-1', 'replace').decode('latin-1')
+
+
 def _build_report(destination, record):
     styles = getSampleStyleSheet()
-    font_path = Path('C:/Windows/Fonts/arial.ttf')
-    if font_path.is_file():
-        if 'GradeCraft' not in pdfmetrics.getRegisteredFontNames():
-            pdfmetrics.registerFont(TTFont('GradeCraft', str(font_path)))
+    font_name = _register_unicode_font()
+    if font_name:
         for style in styles.byName.values():
-            style.fontName = 'GradeCraft'
+            style.fontName = font_name
     styles['BodyText'].leading = 15
     styles['Heading2'].keepWithNext = True
     def para(text, style='BodyText'):
-        return Paragraph(escape(str(text)).replace('\n', '<br/>'), styles[style])
+        raw = str(text)
+        if not font_name:
+            raw = _ascii_safe_text(raw)
+        return Paragraph(escape(raw).replace('\n', '<br/>'), styles[style])
     summary = record['summary']
     content = [para('GradeCraft | Evaluation report', 'Title'), Spacer(1, 5*mm),
                para(record['student'], 'Heading1'), para('Reference: ' + record['knowledgeBase']),

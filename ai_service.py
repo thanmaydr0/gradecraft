@@ -31,11 +31,11 @@ def _parse_rpm_setting(raw: str | None) -> tuple[bool, float, float]:
     """Return (auto_mode, initial_rpm, max_rpm)."""
     text = (raw or "auto").strip().casefold()
     if not text or text == "auto":
-        return True, 120.0, 600.0
+        return True, 48.0, 600.0
     try:
         rpm = max(1.0, float(text))
     except ValueError:
-        return True, 120.0, 600.0
+        return True, 48.0, 600.0
     return False, min(rpm, max(12.0, rpm * 0.85 if rpm > 60 else rpm)), rpm
 
 
@@ -116,10 +116,10 @@ class _BucketState:
     def release_success(self, now: float) -> None:
         self.in_flight = max(0, self.in_flight - 1)
         self.success_streak += 1
-        threshold = 6 if self.auto_mode else 10
+        threshold = 4 if self.auto_mode else 10
         if self.success_streak >= threshold:
             self.success_streak = 0
-            self.rpm = min(self.max_rpm, self.rpm * 1.15 + 2.0)
+            self.rpm = min(self.max_rpm, self.rpm * 1.2 + 3.0)
             self.cwnd = min(MAX_IN_FLIGHT, self.cwnd + 1)
 
     def release_error(self, now: float, *, status: int | None, retry_delay: float | None,
@@ -193,7 +193,7 @@ def _bucket_for(key_index: int, model: str) -> _BucketState:
     bucket = _buckets.get(bucket_key)
     if bucket is None:
         auto_mode, initial_rpm, max_rpm = _parse_rpm_setting(os.getenv("GEMINI_REQUESTS_PER_MINUTE"))
-        initial_cwnd = min(MAX_IN_FLIGHT, max(2, min(8, int(initial_rpm // 15) or 2)))
+        initial_cwnd = min(MAX_IN_FLIGHT, max(2, min(4 if auto_mode else 8, int(initial_rpm // 15) or 2)))
         bucket = _BucketState(
             key_index=key_index,
             model=model,
@@ -303,7 +303,7 @@ def generate(model: str, contents, *, config=None):
     keys = _sync_keys()
     primary = model or MODEL_DEFAULT
     models = [primary] + _fallback_models_for(primary)
-    max_attempts = max(4, int(os.getenv("GEMINI_MAX_ATTEMPTS", "8")))
+    max_attempts = max(4, int(os.getenv("GEMINI_MAX_ATTEMPTS", "10")))
     deadline = time.monotonic() + float(os.getenv("GEMINI_MAX_WAIT_SECONDS", "180"))
     last_exc: Exception | None = None
     active_config = config

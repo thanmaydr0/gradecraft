@@ -1,11 +1,13 @@
 """Parallel high-resolution Gemini OCR with geometric margin detection, crop audits, and whole-booklet reconciliation."""
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import fitz
@@ -15,9 +17,16 @@ from PIL import Image
 from ai_service import generate as gemini_generate, json_config, single_flight
 from cloud_store import cache_get, cache_put
 
+# Keep PyMuPDF's native C cache bounded so 512 MB Render containers never OOM.
+try:
+    fitz.TOOLS.store_maxsize = max(8 * 1024 * 1024, int(os.getenv("MUPDF_STORE_MAX_BYTES", str(25165824))))
+except Exception:
+    pass
+
 OCR_VERSION = "gemini-geometric-reconcile-v7"
-OCR_PAGE_WORKERS = max(4, min(24, int(os.getenv("OCR_PARALLEL_PAGES", "16"))))
+OCR_PAGE_WORKERS = max(1, min(24, int(os.getenv("OCR_PARALLEL_PAGES", "8"))))
 _OCR_PAGE_POOL = ThreadPoolExecutor(max_workers=OCR_PAGE_WORKERS, thread_name_prefix="gradecraft-ocr-page")
+_RENDER_SEMAPHORE = threading.Semaphore(max(1, min(6, int(os.getenv("OCR_RENDER_CONCURRENCY", "2")))))
 
 _SEGMENT_ITEM_SCHEMA = {
     "type": "OBJECT",
@@ -173,7 +182,10 @@ def _render_page_image(document: fitz.Document, index: int, *, dpi: int = 165, m
     longest = max(rect.width, rect.height, 1.0)
     zoom = min(dpi / 72.0, max_edge / longest)
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    try:
+        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    finally:
+        pix = None
     buf = io.BytesIO()
     img.save(buf, format="PNG", compress_level=3)
     raw = buf.getvalue()
@@ -182,6 +194,19 @@ def _render_page_image(document: fitz.Document, index: int, *, dpi: int = 165, m
         img.save(buf, format="JPEG", quality=92, optimize=True)
         raw = buf.getvalue()
     return raw, img
+
+
+def _render_page_bytes(pdf_bytes: bytes, index: int, *, dpi: int = 165, max_edge: int = 1850) -> bytes:
+    """Rasterize one page into compact PNG/JPEG bytes and immediately free native pixmaps."""
+    with _RENDER_SEMAPHORE:
+        with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+            raw, img = _render_page_image(doc, index, dpi=dpi, max_edge=max_edge)
+            try:
+                img.close()
+            except Exception:
+                pass
+        fitz.TOOLS.store_shrink(100)
+        return raw
 
 
 def _image_mime(data: bytes) -> str:
@@ -397,13 +422,18 @@ def _needs_margin_audit(page_result: dict, kb_numbers: set[int]) -> bool:
 def _run_margin_crop_audit(page_doc_bytes: bytes, page_index: int, page_result: dict, model: str,
                            kb_catalog: list[dict]) -> dict:
     """Render a crisp 250-DPI left-margin strip crop to verify ambiguous handwritten question numbers."""
-    with fitz.open(stream=page_doc_bytes, filetype="pdf") as doc:
-        page = doc[page_index]
-        rect = page.rect
-        zoom = min(250.0 / 72.0, 2600.0 / max(rect.height, 1.0))
-        clip = fitz.Rect(rect.x0, rect.y0, rect.x0 + rect.width * 0.34, rect.y1)
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
-        strip_bytes = pix.tobytes("png")
+    with _RENDER_SEMAPHORE:
+        with fitz.open(stream=page_doc_bytes, filetype="pdf") as doc:
+            page = doc[page_index]
+            rect = page.rect
+            zoom = min(250.0 / 72.0, 2600.0 / max(rect.height, 1.0))
+            clip = fitz.Rect(rect.x0, rect.y0, rect.x0 + rect.width * 0.34, rect.y1)
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
+            try:
+                strip_bytes = pix.tobytes("png")
+            finally:
+                pix = None
+        fitz.TOOLS.store_shrink(100)
 
     kb_note = ""
     if kb_catalog:
@@ -459,8 +489,7 @@ def _run_margin_crop_audit(page_doc_bytes: bytes, page_index: int, page_result: 
 def _ocr_single_student_page(pdf_bytes: bytes, index: int, total_pages: int, model: str,
                              kb_catalog: list[dict], kb_numbers: set[int]) -> dict:
     """Transcribe and geometrically audit one student page (cached independently of other pages)."""
-    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
-        img_bytes, pil_img = _render_page_image(doc, index)
+    img_bytes = _render_page_bytes(pdf_bytes, index)
 
     page_hash = hashlib.sha256(img_bytes).hexdigest()
     kb_sig = hashlib.sha256(json.dumps(sorted(kb_numbers)).encode()).hexdigest()[:10] if kb_numbers else "nokb"
@@ -469,8 +498,10 @@ def _ocr_single_student_page(pdf_bytes: bytes, index: int, total_pages: int, mod
     ).hexdigest()
 
     def _compute():
+        nonlocal img_bytes
         cached = cache_get(cache_key)
         if isinstance(cached, dict) and isinstance(cached.get("segments"), list):
+            img_bytes = b""
             return cached
 
         part = types.Part.from_bytes(data=img_bytes, mime_type=_image_mime(img_bytes))
@@ -489,7 +520,9 @@ def _ocr_single_student_page(pdf_bytes: bytes, index: int, total_pages: int, mod
         if not isinstance(raw_page, dict) or not isinstance(raw_page.get("segments"), list):
             raise ValueError(f"Gemini returned an invalid OCR structure on page {index + 1}.")
 
-        filtered = _apply_geometric_filters(raw_page, pil_img)
+        with Image.open(io.BytesIO(img_bytes)) as pil_img:
+            filtered = _apply_geometric_filters(raw_page, pil_img)
+        img_bytes = b""
         if _needs_margin_audit(filtered, kb_numbers):
             try:
                 filtered = _run_margin_crop_audit(pdf_bytes, index, filtered, model, kb_catalog)
@@ -498,7 +531,10 @@ def _ocr_single_student_page(pdf_bytes: bytes, index: int, total_pages: int, mod
         cache_put(cache_key, "ocr_student_page", model, filtered)
         return filtered
 
-    return single_flight(cache_key, _compute)
+    try:
+        return single_flight(cache_key, _compute)
+    finally:
+        img_bytes = b""
 
 
 def _reconcile_document(page_results: list[dict], model: str, kb_catalog: list[dict]) -> tuple[dict[str, dict], list[str]]:
@@ -646,8 +682,7 @@ def _render_reconciled_pages(page_results: list[dict], assignments: dict[str, di
 
 
 def _ocr_single_reference_page(pdf_bytes: bytes, index: int, total_pages: int, model: str) -> str:
-    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
-        img_bytes, _ = _render_page_image(doc, index)
+    img_bytes = _render_page_bytes(pdf_bytes, index)
 
     page_hash = hashlib.sha256(img_bytes).hexdigest()
     cache_key = hashlib.sha256(
@@ -655,8 +690,10 @@ def _ocr_single_reference_page(pdf_bytes: bytes, index: int, total_pages: int, m
     ).hexdigest()
 
     def _compute():
+        nonlocal img_bytes
         cached = cache_get(cache_key)
         if isinstance(cached, dict) and isinstance(cached.get("page_text"), str) and cached["page_text"].strip():
+            img_bytes = b""
             return cached["page_text"]
 
         part = types.Part.from_bytes(data=img_bytes, mime_type=_image_mime(img_bytes))
@@ -681,7 +718,10 @@ def _ocr_single_reference_page(pdf_bytes: bytes, index: int, total_pages: int, m
         cache_put(cache_key, "ocr_page", model, {"page_text": formatted})
         return formatted
 
-    return single_flight(cache_key, _compute)
+    try:
+        return single_flight(cache_key, _compute)
+    finally:
+        img_bytes = b""
 
 
 def extract_pdf_text(data: bytes, purpose: str, kb_text: str | None = None) -> str:
@@ -695,38 +735,42 @@ def extract_pdf_text(data: bytes, purpose: str, kb_text: str | None = None) -> s
     if total_pages == 0:
         raise ValueError("The uploaded PDF has no pages.")
 
-    is_student = purpose == "student answer"
-    if not is_student:
-        futures = [
-            _OCR_PAGE_POOL.submit(_ocr_single_reference_page, data, i, total_pages, model)
-            for i in range(total_pages)
-        ]
-        return "\n\n".join(f.result() for f in futures)
+    try:
+        is_student = purpose == "student answer"
+        if not is_student:
+            futures = [
+                _OCR_PAGE_POOL.submit(_ocr_single_reference_page, data, i, total_pages, model)
+                for i in range(total_pages)
+            ]
+            return "\n\n".join(f.result() for f in futures)
 
-    kb_catalog = _extract_kb_catalog(kb_text)
-    kb_numbers = {int(item["label"][1:]) for item in kb_catalog if str(item.get("label", "")).startswith("Q")}
-    source_hash = hashlib.sha256(data).hexdigest()
-    kb_sig = hashlib.sha256(json.dumps(kb_catalog, sort_keys=True).encode()).hexdigest()[:12] if kb_catalog else "nokb"
-    doc_cache_key = hashlib.sha256(
-        f"{OCR_VERSION}:student_doc:{model}:{source_hash}:{kb_sig}".encode()
-    ).hexdigest()
+        kb_catalog = _extract_kb_catalog(kb_text)
+        kb_numbers = {int(item["label"][1:]) for item in kb_catalog if str(item.get("label", "")).startswith("Q")}
+        source_hash = hashlib.sha256(data).hexdigest()
+        kb_sig = hashlib.sha256(json.dumps(kb_catalog, sort_keys=True).encode()).hexdigest()[:12] if kb_catalog else "nokb"
+        doc_cache_key = hashlib.sha256(
+            f"{OCR_VERSION}:student_doc:{model}:{source_hash}:{kb_sig}".encode()
+        ).hexdigest()
 
-    def _run_student_doc() -> str:
-        cached = cache_get(doc_cache_key)
-        if isinstance(cached, dict) and isinstance(cached.get("text"), str) and cached["text"].strip():
-            return cached["text"]
+        def _run_student_doc() -> str:
+            cached = cache_get(doc_cache_key)
+            if isinstance(cached, dict) and isinstance(cached.get("text"), str) and cached["text"].strip():
+                return cached["text"]
 
-        futures = [
-            _OCR_PAGE_POOL.submit(_ocr_single_student_page, data, i, total_pages, model, kb_catalog, kb_numbers)
-            for i in range(total_pages)
-        ]
-        page_results = [f.result() for f in futures]
-        try:
-            assignments, doc_warnings = _reconcile_document(page_results, model, kb_catalog)
-        except Exception as exc:
-            assignments, doc_warnings = {}, [f"Document-wide question verification fell back to page margins: {exc}"]
-        full_text = _render_reconciled_pages(page_results, assignments, doc_warnings)
-        cache_put(doc_cache_key, "ocr_student_doc", model, {"text": full_text})
-        return full_text
+            futures = [
+                _OCR_PAGE_POOL.submit(_ocr_single_student_page, data, i, total_pages, model, kb_catalog, kb_numbers)
+                for i in range(total_pages)
+            ]
+            page_results = [f.result() for f in futures]
+            try:
+                assignments, doc_warnings = _reconcile_document(page_results, model, kb_catalog)
+            except Exception as exc:
+                assignments, doc_warnings = {}, [f"Document-wide question verification fell back to page margins: {exc}"]
+            full_text = _render_reconciled_pages(page_results, assignments, doc_warnings)
+            cache_put(doc_cache_key, "ocr_student_doc", model, {"text": full_text})
+            return full_text
 
-    return single_flight(doc_cache_key, _run_student_doc)
+        return single_flight(doc_cache_key, _run_student_doc)
+    finally:
+        fitz.TOOLS.store_shrink(100)
+        gc.collect()

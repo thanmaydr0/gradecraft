@@ -322,10 +322,13 @@ def prewarm_reference_questions(kb_text):
     return questions
 
 
-def identify_question_alignment(student_text, kb_text):
-    """Extract question lists page by page, audit label coverage, then align labels."""
+def identify_question_alignment(student_text, kb_text, *, textbook_chunks=None, textbook_sig=""):
+    """Extract question lists page by page, audit label coverage, then align labels (scheme or textbook)."""
+    from textbook import build_textbook_reference_questions, is_textbook_marker_text
+
+    tb_sig = textbook_sig or ("tb" if textbook_chunks else "")
     cache_key = hashlib.sha256(
-        (MODEL + ":alignment-v6:" + student_text + "\0" + kb_text).encode("utf-8")
+        (MODEL + ":alignment-v7:" + tb_sig + ":" + student_text + "\0" + (kb_text or "")).encode("utf-8")
     ).hexdigest()
     cached_alignment = cache_get(cache_key)
     if isinstance(cached_alignment, dict) and all(
@@ -394,16 +397,61 @@ def identify_question_alignment(student_text, kb_text):
         if tagged:
             student_warnings = list(dict.fromkeys(student_warnings + tagged[1]))
 
-    reference_questions, reference_warnings = _extract_reference_questions(kb_text)
     student_questions = group_main_questions(student_questions)
-    warnings = list(dict.fromkeys(student_warnings + reference_warnings))
     if not student_questions:
         raise ValueError("No attempted student answers were recognized. Check the OCR text or upload a clearer scan.")
-    if not reference_questions:
-        raise ValueError("No reference questions were recognized in the selected knowledge base.")
-
     for index, question in enumerate(student_questions, 1):
         question["id"] = f"S{index}"
+
+    textbook_only = is_textbook_marker_text(kb_text)
+    if textbook_only:
+        if not textbook_chunks:
+            raise ValueError("This textbook reference has no uploaded parts yet. Add at least one textbook part before evaluating.")
+        reference_questions = build_textbook_reference_questions(student_questions, textbook_chunks)
+        warnings = list(dict.fromkeys(student_warnings))
+    else:
+        reference_questions, reference_warnings = _extract_reference_questions(kb_text)
+        warnings = list(dict.fromkeys(student_warnings + reference_warnings))
+        if not reference_questions:
+            if textbook_chunks:
+                reference_questions = build_textbook_reference_questions(student_questions, textbook_chunks)
+                warnings.append("Reference document had no explicit Q-headings; matched questions directly against uploaded textbook parts.")
+                textbook_only = True
+            else:
+                raise ValueError("No reference questions were recognized in the selected knowledge base.")
+
+    if textbook_only:
+        matches = []
+        matched_student, matched_reference = set(), set()
+        for sq, rq in zip(student_questions, reference_questions):
+            excerpts = rq.get("textbook_excerpts") or []
+            if excerpts:
+                top = excerpts[0]
+                matches.append({
+                    "student_id": sq["id"],
+                    "reference_id": rq["id"],
+                    "confidence": "high" if top.get("score", 0) >= 2.5 and not sq.get("needs_review") else "medium",
+                    "reason": f"Matched textbook excerpts in {top.get('part_title', 'Textbook')} (Pg {top.get('page', 1)}).",
+                    "exact_label_match": True,
+                    "textbook_grounded": True,
+                })
+                matched_student.add(sq["id"])
+                matched_reference.add(rq["id"])
+            else:
+                warnings.append(f"{sq.get('label', sq['id'])}: no strong textbook passage matched automatically; review reference excerpts.")
+        result = {
+            "student_questions": student_questions,
+            "reference_questions": reference_questions,
+            "matches": matches,
+            "unmatched_student_ids": [q["id"] for q in student_questions if q["id"] not in matched_student],
+            "unmatched_reference_ids": [q["id"] for q in reference_questions if q["id"] not in matched_reference],
+            "warnings": list(dict.fromkeys(warnings)),
+            "source_mode": "textbook",
+        }
+        if not result["warnings"] and not any(question.get("needs_review") for question in student_questions):
+            cache_put(cache_key, "question_alignment", MODEL, result)
+        return result
+
     for index, question in enumerate(reference_questions, 1):
         question["id"] = f"R{index}"
 

@@ -1,0 +1,39 @@
+services:
+  - type: web
+    name: gradecraft-oregon
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: APP_SESSION_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        value: https://bzdykeevbkdchcplkbxd.supabase.co
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: gradecraft-private
+      - key: MAX_PARALLEL_SCRIPTS
+        value: "3"
+      - key: MAX_BATCH_SIZE
+        value: "10"
+      - key: GEMINI_MAX_IN_FLIGHT
+        value: "6"
+      - key: GEMINI_REQUESTS_PER_MINUTE
+        value: auto
+      - key: OCR_PARALLEL_PAGES
+        value: "2"
+      - key: OCR_RENDER_CONCURRENCY
+        value: "2"
+      - key: MUPDF_STORE_MAX_BYTES
+        value: "25165824"
+      - key: GRADE_PARALLEL_WORKERS
+        value: "4"
+      - key: GEMINI_RATE_LIMIT_FALLBACK
+        value: "1"

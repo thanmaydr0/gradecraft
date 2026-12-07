@@ -70,36 +70,55 @@ def _session() -> requests.Session:
 def request(method: str, path: str, *, params=None, json_body=None, data=None,
             headers=None, timeout=(12, 45), expected=(200, 201, 204)):
     require_configured()
-    try:
-        response = _session().request(
-            method,
-            f"{SUPABASE_URL}{path}",
-            params=params,
-            json=json_body,
-            data=data,
-            headers=_headers(headers),
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        # Never echo raw request exceptions: InvalidHeader messages can contain
-        # the rejected header value (including the API key itself).
-        host = urlsplit(SUPABASE_URL).hostname or "unknown host"
-        if isinstance(exc, requests.exceptions.InvalidHeader):
-            detail = "invalid HTTP header; whitespace was removed from the configured key"
-        elif isinstance(exc, requests.Timeout):
-            detail = "request timed out"
-        elif isinstance(exc, requests.SSLError):
-            detail = "TLS connection error"
-        elif isinstance(exc, requests.ConnectionError):
-            detail = "connection error"
-        else:
-            detail = type(exc).__name__
-        raise CloudStoreError(
-            f"Could not reach Supabase at {host} ({detail})."
-        ) from exc
-    if response.status_code not in expected:
+    prefer = str((headers or {}).get("Prefer", ""))
+    idempotent = method.upper() in {"GET", "HEAD", "DELETE"} or "resolution=merge-duplicates" in prefer
+    retry_delays = (0.4, 1.1) if idempotent else ()
+    response = None
+    last_exc = None
+
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            response = _session().request(
+                method,
+                f"{SUPABASE_URL}{path}",
+                params=params,
+                json=json_body,
+                data=data,
+                headers=_headers(headers),
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt < len(retry_delays) and not isinstance(exc, requests.exceptions.InvalidHeader):
+                time.sleep(retry_delays[attempt])
+                continue
+            # Never echo raw request exceptions: InvalidHeader messages can contain
+            # the rejected header value (including the API key itself).
+            host = urlsplit(SUPABASE_URL).hostname or "unknown host"
+            if isinstance(exc, requests.exceptions.InvalidHeader):
+                detail = "invalid HTTP header; whitespace was removed from the configured key"
+            elif isinstance(exc, requests.Timeout):
+                detail = "request timed out"
+            elif isinstance(exc, requests.SSLError):
+                detail = "TLS connection error"
+            elif isinstance(exc, requests.ConnectionError):
+                detail = "connection error"
+            else:
+                detail = type(exc).__name__
+            raise CloudStoreError(
+                f"Could not reach Supabase at {host} ({detail})."
+            ) from exc
+
+        if response.status_code in expected:
+            break
+        if response.status_code in (502, 503, 504) and attempt < len(retry_delays):
+            time.sleep(retry_delays[attempt])
+            continue
         detail = response.text[:240].replace("\n", " ")
         raise CloudStoreError(f"Supabase returned HTTP {response.status_code}: {detail}")
+
+    if response is None:
+        raise CloudStoreError("Could not reach Supabase.") from last_exc
     if not response.content:
         return None
     try:
@@ -174,7 +193,7 @@ def _storage_origin() -> str:
 
 def _tus_request(method: str, url: str, *, headers: dict, data=None):
     try:
-        response = requests.request(method, url, headers=headers, data=data, timeout=(15, 90))
+        response = _session().request(method, url, headers=headers, data=data, timeout=(15, 90))
     except requests.RequestException as exc:
         raise CloudStoreError("Supabase resumable upload was interrupted by a network error.") from exc
     return response
